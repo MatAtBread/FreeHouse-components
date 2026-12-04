@@ -11,6 +11,7 @@ idf_component_register(
         esp_netif
         lwip
         app_update
+        esp_timer
 )
 
 # dev_wifi_init() is an extern "C" callback that each project provides (e.g. in board.c).

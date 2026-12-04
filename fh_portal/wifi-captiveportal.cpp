@@ -7,11 +7,17 @@
     CONDITIONS OF ANY KIND, either express or implied.
 */
 
+#include <string.h>
 #include <sys/param.h>
 
+#include "esp_attr.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "esp_wifi.h"
 
@@ -32,6 +38,24 @@ extern "C" esp_err_t dev_wifi_init(wifi_init_config_t *config);
 
 extern "C" const char *TAG;
 
+// ── Configured-AP watcher ──────────────────────────────────────────────────
+// When the portal was started because the configured AP couldn't be reached,
+// periodically scan for it and restart (to reconnect through the normal boot
+// path) once it reappears. Skipped while a client is, or recently was, connected
+// to the soft-AP, since that suggests someone is reconfiguring the device.
+#define WATCH_BASE_INTERVAL_US (2LL * 60 * 1000 * 1000)
+#define WATCH_MAX_INTERVAL_US  (30LL * 60 * 1000 * 1000)
+#define WATCH_CLIENT_QUIET_US  (5LL * 60 * 1000 * 1000)
+#define WATCH_RTC_MAGIC        0x46485754u
+
+static char watch_ssid[33];
+static volatile int64_t last_client_us = -WATCH_CLIENT_QUIET_US;
+
+// Survives esp_restart(). If the AP was seen but the reconnect still failed and we
+// are back in the portal, the scan interval doubles on each attempt (up to 30 min).
+static RTC_NOINIT_ATTR uint32_t watch_magic;
+static RTC_NOINIT_ATTR uint32_t watch_attempts;
+
 static char portal_redirect_url[40] = "http://192.168.4.1/";
 
 const char* get_portal_redirect_url(void) {
@@ -41,6 +65,10 @@ const char* get_portal_redirect_url(void) {
 static void wifi_event_handler(void *arg, esp_event_base_t event_base,
                                int32_t event_id, void *event_data)
 {
+    if (event_id == WIFI_EVENT_AP_STACONNECTED || event_id == WIFI_EVENT_AP_STADISCONNECTED) {
+        last_client_us = esp_timer_get_time();
+    }
+
     if (event_id == WIFI_EVENT_AP_STACONNECTED) {
         wifi_event_ap_staconnected_t *event = (wifi_event_ap_staconnected_t *)event_data;
         ESP_LOGI(TAG, "station " MACSTR " join, AID=%d",
@@ -178,7 +206,75 @@ static esp_err_t getHandler(httpd_req_t *req) {
     return handler->getHandler(req);
 }
 
+// Targeted scan for one SSID. Like /scan, temporarily promotes AP-only to APSTA.
+static bool scan_for_ssid(const char *ssid) {
+  wifi_mode_t mode;
+  if (esp_wifi_get_mode(&mode) != ESP_OK) return false;
+
+  bool promoted = (mode == WIFI_MODE_AP);
+  if (promoted) esp_wifi_set_mode(WIFI_MODE_APSTA);
+
+  wifi_scan_config_t scan_cfg = {};
+  scan_cfg.ssid = (uint8_t *)ssid;
+  scan_cfg.show_hidden = true;
+  scan_cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+  scan_cfg.scan_time.active.min = 100;
+  scan_cfg.scan_time.active.max = 300;
+
+  uint16_t found = 0;
+  esp_err_t err = esp_wifi_scan_start(&scan_cfg, true);
+  if (err == ESP_OK) {
+    esp_wifi_scan_get_ap_num(&found);
+    esp_wifi_clear_ap_list();
+  } else {
+    ESP_LOGW(TAG, "AP watch scan: %s", esp_err_to_name(err));
+  }
+
+  if (promoted) esp_wifi_set_mode(WIFI_MODE_AP);
+  return found > 0;
+}
+
+static void watch_task(void *) {
+  uint32_t attempts = (watch_magic == WATCH_RTC_MAGIC) ? watch_attempts : 0;
+  int64_t interval = WATCH_BASE_INTERVAL_US << MIN(attempts, 4u);
+  if (interval > WATCH_MAX_INTERVAL_US) interval = WATCH_MAX_INTERVAL_US;
+
+  ESP_LOGI(TAG, "Watching for '%s' every %llds (attempt %lu)",
+           watch_ssid, interval / 1000000, (unsigned long)attempts);
+
+  int64_t next = esp_timer_get_time() + interval;
+  while (captive_mode) {
+    vTaskDelay(pdMS_TO_TICKS(5000));
+    int64_t now = esp_timer_get_time();
+    if (now < next || !captive_mode) continue;
+    next = now + interval;
+
+    wifi_sta_list_t clients;
+    if (esp_wifi_ap_get_sta_list(&clients) == ESP_OK && clients.num > 0) {
+      ESP_LOGI(TAG, "AP watch: %d client(s) connected, skipping scan", clients.num);
+      continue;
+    }
+    if (now - last_client_us < WATCH_CLIENT_QUIET_US) {
+      ESP_LOGI(TAG, "AP watch: client seen recently, skipping scan");
+      continue;
+    }
+
+    if (scan_for_ssid(watch_ssid)) {
+      ESP_LOGW(TAG, "'%s' is visible again, restarting to reconnect", watch_ssid);
+      watch_magic = WATCH_RTC_MAGIC;
+      watch_attempts = attempts + 1;
+      vTaskDelay(pdMS_TO_TICKS(100));  // Let the log drain
+      esp_restart();
+    }
+  }
+  vTaskDelete(NULL);
+}
+
 void start_web_server(HttpGetHandler *_handler) {
+  // Outside captive mode the web server is only started once STA is connected,
+  // so any reconnect attempt the AP watcher made has succeeded.
+  if (!captive_mode) watch_magic = 0;
+
   if (handler) {
     ESP_LOGI(TAG, "Web server already started");
     return;
@@ -222,7 +318,7 @@ void start_web_server(HttpGetHandler *_handler) {
   }
 }
 
-void start_captive_portal(HttpGetHandler *_handler, const char *ssid) {
+void start_captive_portal(HttpGetHandler *_handler, const char *ssid, const char *sta_ssid) {
   /*
       Turn of warnings from HTTP server as redirecting traffic will yield
       lots of invalid requests
@@ -248,6 +344,11 @@ void start_captive_portal(HttpGetHandler *_handler, const char *ssid) {
   // Start the DNS server that will redirect all queries to the softAP IP
   dns_server_config_t dns_config = DNS_SERVER_CONFIG_SINGLE("*" /* all A queries */, "WIFI_AP_DEF" /* softAP netif ID */);
   dns_handle = start_dns_server(&dns_config);
+
+  if (sta_ssid && sta_ssid[0]) {
+    strlcpy(watch_ssid, sta_ssid, sizeof(watch_ssid));
+    xTaskCreate(watch_task, "ap_watch", 3072, NULL, tskIDLE_PRIORITY + 1, NULL);
+  }
 }
 
 void stop_web_server(void) {
