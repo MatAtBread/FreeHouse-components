@@ -20,7 +20,7 @@ void GPIO::pinMode(int pin, PinMode mode) {
   gpio_reset_pin((gpio_num_t)pin);
   gpio_config_t cfg = {
     .pin_bit_mask = 1ULL << pin,
-    .mode = mode == INPUT ? GPIO_MODE_INPUT : GPIO_MODE_OUTPUT, // Also, OD variants
+    .mode = (gpio_mode_t)mode,
     .pull_up_en = GPIO_PULLUP_DISABLE,
     .pull_down_en = GPIO_PULLDOWN_DISABLE,
     .intr_type = GPIO_INTR_DISABLE
@@ -48,7 +48,6 @@ void GPIO::sleepState(int pin, bool value) {
     gpio_set_level((gpio_num_t)pin, value); // Force Phase LOW to prevent H-Bridge gate float
 
     // 5. Force the IO MUX sleep engine to isolate pins from background peripherals
-    // Crucial for NSLEEP (19) and CHARGING (20) to detach them from the native USB PHY
     gpio_sleep_sel_en((gpio_num_t)pin);
 
     // 6. Lock these exact states directly into the hardware digital retention latches

@@ -7,7 +7,8 @@
 
 enum PinMode {
     INPUT = GPIO_MODE_INPUT,
-    OUTPUT = GPIO_MODE_OUTPUT
+    OUTPUT = GPIO_MODE_OUTPUT,
+    OUTPUT_OD = GPIO_MODE_OUTPUT_OD
 };
 
 class GPIO {
