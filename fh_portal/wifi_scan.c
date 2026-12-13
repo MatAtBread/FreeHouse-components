@@ -46,7 +46,15 @@ esp_err_t wifi_scan_http_handler(httpd_req_t *req) {
         }
     };
 
+    uint16_t ap_count = SCAN_MAX_APS;
+    wifi_ap_record_t *aps = calloc(SCAN_MAX_APS, sizeof(wifi_ap_record_t));
+
     esp_err_t err = esp_wifi_scan_start(&scan_cfg, true);
+    if (err == ESP_OK) {
+        // Before going back to AP-only, as that discards the results
+        if (aps) err = esp_wifi_scan_get_ap_records(&ap_count, aps);
+        else esp_wifi_clear_ap_list();
+    }
 
     if (promoted) {
         esp_wifi_set_mode(WIFI_MODE_AP);
@@ -54,20 +62,17 @@ esp_err_t wifi_scan_http_handler(httpd_req_t *req) {
 
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "wifi scan: %s", esp_err_to_name(err));
+        free(aps);
         httpd_resp_set_type(req, "application/json");
         httpd_resp_sendstr(req, "[]");
         return ESP_OK;
     }
 
-    uint16_t ap_count = SCAN_MAX_APS;
-    wifi_ap_record_t *aps = calloc(SCAN_MAX_APS, sizeof(wifi_ap_record_t));
     if (!aps) {
         httpd_resp_set_type(req, "application/json");
         httpd_resp_sendstr(req, "[]");
         return ESP_OK;
     }
-    esp_wifi_scan_get_ap_records(&ap_count, aps);
-
     // 96 bytes per entry is generous: prefix comma + {"ssid":"<64 escaped>","rssi":-100}
     const size_t json_size = SCAN_MAX_APS * 96 + 4;
     char *json = malloc(json_size);
